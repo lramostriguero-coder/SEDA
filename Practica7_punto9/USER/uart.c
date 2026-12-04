@@ -124,7 +124,7 @@ static int uart0_set_baudrate(unsigned int baudrate) {
  					   					  
 void uart0_init(int baudrate) {
     
-    LPC_PINCON->PINSEL0|=(1<<4)|(1<<6);// Change P0.2 and P0.3 mode to TXD0 and RXD0
+    LPC_PINCON->PINSEL9|=(1<<4)|(1<<6);// Change P0.2 and P0.3 mode to TXD0 and RXD0
   
     LPC_UART0->LCR &= ~STOP_1_BIT & ~PARITY_NONE; // Set 8N1 mode (8 bits/dato, sin pariad, y 1 bit de stop)
     LPC_UART0->LCR |= CHAR_8_BIT;
