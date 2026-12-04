@@ -232,7 +232,7 @@ static int uart3_set_baudrate(unsigned int baudrate) {
 void uart3_init(int baudrate) {
     
 		LPC_SC->PCONP |= (1<<25);											// Enable UART3 alimentation
-    LPC_PINCON->PINSEL0 |=(2<<1)|(2<<0);				// Change P0.0 and P0.1 mode to TXD3 and RXD3
+    LPC_PINCON->PINSEL0 |=(3<<24)|(3<<26);			   	// Change P0.0 and P0.1 mode to TXD3 and RXD3
   
     LPC_UART3->LCR &= ~STOP_1_BIT & ~PARITY_NONE; // Set 8N1 mode (8 bits/dato, sin pariad, y 1 bit de stop)
     LPC_UART3->LCR |= CHAR_8_BIT;

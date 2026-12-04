@@ -434,14 +434,14 @@
               <FilePath>..\USER\tp_simple.c</FilePath>
             </File>
             <File>
-              <FileName>uart.h</FileName>
-              <FileType>5</FileType>
-              <FilePath>..\USER\uart.h</FilePath>
+              <FileName>i2c_lpc17xx.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\USER\i2c_lpc17xx.c</FilePath>
             </File>
             <File>
-              <FileName>uart.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\USER\uart.c</FilePath>
+              <FileName>i2c_lpc17xx.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\USER\i2c_lpc17xx.h</FilePath>
             </File>
           </Files>
         </Group>
