@@ -1,33 +1,33 @@
-/*
-Inclusion de la Práctica 6 en el proyecto.
-*/
-
 #include <LPC17xx.H>
-#include <glcd.h>
+#include <GLCD.h>
 #include <TouchPanel.h>
 #include <stdio.h>
 #include <string.h>
 #include "uart.h"
+#include "i2c_lpc17xx.h"
 #include <math.h>
 
-#define Fpclk 25e6	// Fcpu/4 (defecto después del reset)
-#define Fpwm 2e3		// Frecuencia de la señal PWM (brillo LCD)
-#define F_muestreo 50 	 // Fs=50Hz (Cada 20 ms se toma una muestra del canal 0 y 1)
+#define Fpclk 25e6			// Fcpu/4 (defecto después del reset)
+#define Fpwm 2e3				// Frecuencia de la señal PWM (brillo LCD)
+#define F_muestreo 50  	// Fs=50Hz (Cada 20 ms se toma una muestra del canal 0 y 1)
 
-#define T_pwm 15e-3	// Periodo de la PWM generada por TIMER 0 (servos)
+#define T_pwm 15e-3			// Periodo de la PWM generada por TIMER 0 (servos)
 #define Tmin 0.5e-3	
 #define Tmax 2.6e-3	
 uint32_t cuentas_periodo = Fpclk * T_pwm;
 uint32_t cuentas[2];
 
-#define ZONAS 2			// Zona valida o no valida
+#define ZONAS 2					// Zona valida o no valida
 #define PI 3.14
 
-#define V_OSC 300 	// Medida con LDR a oscuras (mV)
-#define V_LUZ 3000 	// Medida con LDR con luz (mV)
+#define V_OSC 300 			// Medida con LDR a oscuras (mV)
+#define V_LUZ 3000 			// Medida con LDR con luz (mV)
 
-#define F_sample 8000 		// Frecuncia de muestreo de audio 8kHz
-#define N_muestras 16000 	// 2s de audio a 8kHz
+#define F_sample 8000 	// Frecuncia de muestreo de audio 8kHz
+#define N_muestras 16000// 2s de audio a 8kHz
+
+#define T_SHT31 0.5				// periodo de interrupción del Timer 3 (s)
+#define POLYNOMIAL 0x131	//  P(x) = x^8 + x^5 + x^4 + 1 (CRC del SHT31)
 
 /* Estructura de zona inicial y zona final captadas por el LIDAR */
 struct t_zona
@@ -50,7 +50,6 @@ struct t_screenZone
 	uint8_t  pressed;
 };
 
-/* Definicion de las diferentes zonas de la pantalla */
 /* Definicion de las diferentes zonas de la pantalla (Pantalla de 240 x 320 px) */
 struct t_screenZone zone_10 = { 20,   4, 200,  36, 0}; /* Botón Menú superior                 */
 
@@ -65,6 +64,7 @@ struct t_screenZone zone_7  = {155, 186,  30,  30, 0}; /* Botón Disminuir 2     
 struct t_screenZone zone_3  = { 20, 236, 200,  38, 0}; /* Visualizacion brilloDisplay         */
 struct t_screenZone zone_8  = { 55, 278,  30,  30, 0}; /* Botón Aumentar 3                    */
 struct t_screenZone zone_9  = {155, 278,  30,  30, 0}; /* Botón Disminuir 3										*/
+struct t_screenZone zone_11 = { 20, 280, 200,  36, 0}; /* Botón Temperatura y humedad				  */
 
 /* Estados para grabación de audio */
 typedef enum audio 
@@ -110,6 +110,7 @@ typedef enum
 	principal,		// pantalla principal 
 	LiDAR,				// dibujar entorno lidar
 	indicador,		// servos controlados por potenciometro o LiDAR
+	sensor,				// temperatura y humedad 
 } t_pantalla;
 
 t_pantalla pantalla = menu; // Pantalla inicial
@@ -154,6 +155,136 @@ uint16_t distancia_minima;			// umbral de distancia de prueba
 int angulo_deteccion = 0;				// usada solo si deteccion = 1
 
 t_estado_LIDAR estado_lidar = esperando_cab1; // Estado incial Rx LIDAR
+
+//================================================== AÑADIDO (P8) =============================================================================
+/* Variables del sistema visibles desde la web (HTTP_CGI.c) */
+uint16_t angulo = 0;    // Angulo actual (grados)
+uint16_t modo   = 0;    // 0 = Modo Normal, 1 = Modo Configuracion
+uint16_t alarma = 0;    // 0 = desactivada, 1 = activada
+uint16_t umbral = 100;  // Umbral de activacion de la alarma (cm)
+ 
+/* Variables de la pagina de LEDs del profesor (las usa HTTP_CGI.c).
+   P3.25 y P3.26 ahora son los servos, asi que ya no actuan sobre el hardware. */
+uint8_t led_1 = 0;
+uint8_t led_2 = 0;
+uint8_t flagUpdateLeds = 0;
+//================================================= FIN AÑADIDO (P8) ==========================================================================
+
+// ======================================================== AÑADIDO (P9) ================================================================================
+uint16_t addr= 0x44;					// Dirección I2C del SHT31
+uint16_t command= 0x2416;			// Disparo único, repetibilidad baja
+uint16_t temp = 0x0;					// ST: Temperatura recibida (16 bits)
+uint16_t hum = 0x0;						// SH: Humedad recibida (16 bits)
+uint8_t CRC_temp;							// CRC recibido de la temperatura
+uint8_t CRC_hum;							// CRC recibido de la humedad
+uint8_t crc_ok;								// 1 = medidas válidas, 0 = error de CRC
+float rh, t;									// Humedad (%RH) y temperatura (ºC)
+
+volatile uint8_t fase_sht31 = 0;		// 0 = toca disparar, 1 = toca leer
+volatile uint8_t flag_disparo = 0;		// Semáforo: disparar medida
+volatile uint8_t flag_lectura = 0;		// Semáforo: leer medida
+
+// P0.0 = SDA y P0.1 = SCL 
+void init_I2C(void)
+{
+	LPC_PINCON->PINSEL0 &= ~(3<<0);		// P0.0 como GPIO (SDA)
+	LPC_PINCON->PINSEL0 &= ~(3<<2);		// P0.1 como GPIO (SCL)
+	LPC_GPIO0->FIODIR |= (1<<0)|(1<<1);	// Salidas
+	LPC_GPIO0->FIOSET  = (1<<0)|(1<<1);	// Bus en reposo (nivel alto)
+}
+
+// Convierte los valores SH y ST a %RH y ºC (fórmulas del datasheet)
+void decod(uint16_t temp, uint16_t hum)
+{
+	rh = (float)(100.0 * hum / 65535.0);
+	t = (float)(175.0 * temp / 65535.0 -45.0);
+}
+
+// Calcula el CRC-8 de los datos (función dada en el enunciado)
+static uint8_t SHT31_CalcCrc(uint8_t *data, uint8_t nbrOfBytes)
+{
+	uint8_t bit; // bit mask
+	uint8_t crc = 0xFF; // calculated checksum
+	uint8_t byteCtr; // byte counter
+	
+	// calculates 8-Bit checksum with given polynomial
+	for(byteCtr = 0; byteCtr < nbrOfBytes; byteCtr++)
+	{
+		crc ^= (data[byteCtr]);
+		for(bit = 8; bit > 0; --bit)
+		{
+			if(crc & 0x80) crc = (crc << 1) ^ POLYNOMIAL;
+			else crc = (crc << 1);
+		}
+	}
+	
+	return crc;
+}
+
+// Envía el comando de disparo único al sensor
+void SHT31_disparo(void)
+{
+	I2CSendAddr(addr, 0);				// START + dirección + escritura
+	I2CSendByte((command >> 8)&0xFF);	// MSB del comando
+	I2CSendByte((command)&0xFF);		// LSB del comando
+	I2CSendStop();			
+}
+
+// Lee la medida, comprueba el CRC y convierte a ºC y %RH
+void SHT31_lectura(void)
+{
+	uint8_t d_temp[2], d_hum[2];
+
+	I2CSendAddr(addr, 1);									// START + dirección + lectura
+	temp = (uint16_t)(I2CGetByte(0)<<8);	// MSB temperatura
+	temp |= I2CGetByte(0);								// LSB temperatura
+	CRC_temp = I2CGetByte(0);							// CRC temperatura
+	hum = (uint16_t)(I2CGetByte(0)<<8);		// MSB humedad
+	hum |= I2CGetByte(0);									// LSB humedad
+	CRC_hum = I2CGetByte(1);							// CRC humedad (último byte -> NACK)
+	I2CSendStop();
+
+	d_temp[0] = temp >> 8;
+	d_temp[1] = temp & 0xFF;
+	d_hum[0]  = hum >> 8;
+	d_hum[1]  = hum & 0xFF;
+
+	if(SHT31_CalcCrc(d_temp,2) == CRC_temp && SHT31_CalcCrc(d_hum,2) == CRC_hum)
+	{
+		crc_ok = 1;
+		decod(temp, hum);				// Solo se actualiza si los datos son válidos
+	}
+	else crc_ok = 0;					// Error: se mantiene la medida anterior
+}
+
+// Timer 3 interrumpe cada T_SHT31 segundos
+void init_TIMER3(void)
+{
+	LPC_SC->PCONP |= (1 << 23);					// Alimenta el Timer 3
+	LPC_TIM3->PR = 0x00;
+	LPC_TIM3->MCR = 0x03;									// Reset TC on match e interrumpir
+	LPC_TIM3->MR0 = (Fpclk * T_SHT31) - 1;// Interrumpe cada 0,5 s
+	LPC_TIM3->TCR = 0x02;								// Timer STOP y RESET
+	LPC_TIM3->TCR = 0x01;								// Timer START
+
+	NVIC_EnableIRQ(TIMER3_IRQn);
+	NVIC_SetPriority(TIMER3_IRQn,3);		// Prioridad baja (solo activa flags)
+}
+
+// Alterna entre disparar y leer: sin esperas activas
+void TIMER3_IRQHandler(void)
+{
+	LPC_TIM3->IR = (1<<0);					// Borrar flag interrupción
+	if(fase_sht31 == 0){
+		flag_disparo = 1;					// Semáforo: toca disparar
+		fase_sht31 = 1;
+	}
+	else{
+		flag_lectura = 1;					// Semáforo: toca leer (ya han pasado 0,5 s)
+		fase_sht31 = 0;
+	}
+}
+// ======================================================== FIN AÑADIDO (P9) ================================================================================
 
 
 //================================================== AÑADIDO (P7) =============================================================================
@@ -722,6 +853,7 @@ void checkTouchPanel(void)
 		 zone_8.pressed = 1;
 		 zone_9.pressed = 1;
 		 zone_10.pressed = 1;
+		 zone_11.pressed = 1;	
      
    }  
 }
@@ -835,6 +967,7 @@ void pintar_LCD(t_pantalla nueva_pantalla)
 			squareButton(&zone_1, "Pantalla principal     ", White, Blue);
 			squareButton(&zone_2, "Visulizacion de LiDAR  ", White, Blue);
 			squareButton(&zone_3, "Modo indicador         ", White, Blue);
+			squareButton(&zone_11,"Temperatura y humedad  ", White, Blue);	// P9
 			break;
 		
 		case principal:
@@ -850,6 +983,12 @@ void pintar_LCD(t_pantalla nueva_pantalla)
 			squareButton(&zone_1, "Indicador potenciometro", White, Blue);
 			squareButton(&zone_2, "Indicador de LiDAR     ", White, Blue);
 			break;
+			
+		case sensor:		
+			squareButton(&zone_10,"         MENU          ", White, Blue);
+			squareButton(&zone_1, "Temp:               C   ", White, Blue);
+			squareButton(&zone_2, "Humedad:            %   ", White, Blue);
+			break;
 		default:
 			break;
 	
@@ -857,345 +996,243 @@ void pintar_LCD(t_pantalla nueva_pantalla)
 }
 
 //================================================== AÑADIDO (P8) =============================================================================
-
-/* Inicializacion de todos los perifericos de las practicas 1-7 (antes al principio de main) */
-
+/* Inicializacion de todos los perifericos de las practicas 1-7 */
 void init_app(void)
-
 {
-
 	configPWM();
-
 	LCD_Initializtion();
-
 	LCD_Clear(Black);		
-
 	TP_Init(); 
-
 	//TouchPanel_Calibrate(); /* Configurar "matrix" y comentar para eliminar la calibración */
 
 	pintar_LCD(menu);
-
+	
 	/* UART0 y 3 (Comandos por Terminal y Rx datos LIDAR) */
-
 	ptr_rx=buffer;	    		  // Inicializa el puntero de recepción al comienzo del buffer
-
+	
 	uart0_init(115200); 		 	// Configura la UART0 a 115200 baudios, 8 bits, 1 bit stop
-
 	uart3_init(115200);				// Configura la UART3 a 115200 baudios, 8 bits, 1 bit stop
-
+	
 	LPC_PINCON->PINSEL7|=(2<<18); // P3.25 es MAT0.0	
-
 	LPC_PINCON->PINSEL7|=(2<<20); // P3.26 es MAT0.1	
-
+	
 	cuentas[0]= Fpclk*Tmin;			// Posicion de reposo servo 0
-
 	cuentas[1]= Fpclk*Tmin;			// Posicion de reposo servo 1
-
 	set_indicador_360(0);
-
+	
 	init_TIMER0();
-
 	NVIC_EnableIRQ(TIMER0_IRQn);
- 
+	
 	tx_cadena_UART0("Esto es una prueba de la UART0 del LPC1768 a 115200 baudios\n\r");
-
 	estado = enviando_msj_inicial;
 
 	// AÑADIDO P6
-
 	NVIC_SetPriorityGrouping(2);
-
 	init_ADC();
-
 	init_TIMER1();
 
 	// AÑADIDO P7
-
 	init_DAC();
-
 	init_TIMER2();
-
 	init_Externas();
+	
+	// AÑADIDO P9
+	init_I2C();				// P0.0 = SDA, P0.1 = SCL
+	init_TIMER3();		// Interrupción periódica para el sensor
+	//
+
 
 }
  
-/* Una vuelta del bucle de las practicas 1-7 (antes el while(1) de main).
-
+/* Una vuelta del bucle de las practicas 1-7.
    Se llama continuamente desde main.c, alternando con main_TcpNet(). */
 
 void app_loop(void)
-
 {
-
 	char texto[40];									// Notifica por pantalla si hay deteccion.
-
 	uint16_t V_pot, grados_pot, luz, p;	// Lectura de tension en el potenciómetro y en el LDR
  
-	if(fin_grabacion){		// Semaforo: ha terminado la grabacion
-
-		init_ADC();					// Volver a configurar el ADC para potenciometro
-
-		fin_grabacion=0;
-
+	// AÑADIDO P9: medida del sensor sin esperas activas
+	if(flag_disparo)
+	{
+		flag_disparo = 0;
+		SHT31_disparo();
 	}
-
+	if(flag_lectura)
+	{
+		flag_lectura = 0;
+		SHT31_lectura();
+	}
+	
+	if(fin_grabacion){		// Semaforo: ha terminado la grbacion
+		init_ADC();					// Volver a configurar el ADC para potenciometro
+		fin_grabacion=0;		// Desactiva semáforo
+	}
+	//
+	
+	if(fin_grabacion){		// Semaforo: ha terminado la grabacion
+		init_ADC();					// Volver a configurar el ADC para potenciometro
+		fin_grabacion=0;
+	}
 	maquina_de_estados();
-
 	checkTouchPanel();
-
 	setBrillo(brilloDISP);
 
 	if (brillo_auto)	
-
 	{
-
 		luz = (uint32_t)(canal_1 * 3300/4095); 	 // LDR en mV
 
 		if (luz < V_OSC)
-
 			p = 20;
-
 		else
-
 		{
-
 			p = (uint32_t)((luz - V_OSC) * 100 / (V_LUZ - V_OSC));	// Porcentaje de luminosidad en funcion de Luz
-
 			if (p < 20)  p = 20;
-
 			if (p > 100) p = 100;
-
 		}
-
 		brilloDISP = p;
-
 	}
-
-	switch(pantalla)
-
-	{
-
-		case menu: 			/* Pantalla de Menú	*/
-
-			if (zoneNewPressed(&zone_1))	pintar_LCD(principal);
-
-			if (zoneNewPressed(&zone_2)) 	pintar_LCD(LiDAR);
-
-			if (zoneNewPressed(&zone_3)) 	pintar_LCD(indicador);
-
-			if (zoneNewPressed(&zone_10)) pintar_LCD(menu);
-
-			break;
-
-		case principal: /* Pantalla principal */
-
-			if (zoneNewPressed(&zone_10)) {	
-
-				pintar_LCD(menu); // Cambio de pantalla
-
-				break;						// Salir del case
-
-			}
-
-			if (zonePressed(&zone_1)){
-
-					angLIDAR = 0;}
-
-			if (zonePressed(&zone_2)){
-
-					umbDISTANCIA = 0;}
-
-			if (zoneNewPressed(&zone_3)){
-
-					brilloDISP = 20;
-
-					brillo_auto = !brillo_auto;}
-
-			if (!brillo_auto)
-
-			{
-
-				if (zonePressed(&zone_8)){
-
-					(brilloDISP < 100) ? brilloDISP = brilloDISP + 1 : brilloDISP;
-
+	
+		switch(pantalla)
+		{
+			case menu: 			/* Pantalla de Menú	*/
+				if (zoneNewPressed(&zone_1))	pintar_LCD(principal);
+				if (zoneNewPressed(&zone_2)) 	pintar_LCD(LiDAR);
+				if (zoneNewPressed(&zone_3)) 	pintar_LCD(indicador);
+				if (zoneNewPressed(&zone_11)) pintar_LCD(sensor);	// P9
+				if (zoneNewPressed(&zone_10)) pintar_LCD(menu);
+				break;
+			
+			case principal: /* Pantalla principal */
+				if (zoneNewPressed(&zone_10)) {	
+					pintar_LCD(menu); // Cambio de pantalla
+					break;						// Salir del case
 				}
-
-				if (zonePressed(&zone_9)){
-
-					if(brilloDISP == 20) {
-
-							brilloDISP = 20;} 
-
-					else { 
-
-							brilloDISP = brilloDISP - 1;}
-
-				}
-
-			}
-
-			if (zoneNewPressed(&zone_4)){
-
-					(angLIDAR == 360) ? angLIDAR = 360 : angLIDAR ++; 
-
-			}
-
-			if (zoneNewPressed(&zone_5)){
-
-					(angLIDAR == 0) ? angLIDAR = 0 : angLIDAR --; 
-
-			}
-
-			if (zoneNewPressed(&zone_6)){
-
-					umbDISTANCIA = umbDISTANCIA + 0.1;
-
-			}
-
-			if (zoneNewPressed(&zone_7)){
-
-				if (umbDISTANCIA <= 0.1) {
-
+				if (zonePressed(&zone_1)){
+						angLIDAR = 0;}
+				if (zonePressed(&zone_2)){
 						umbDISTANCIA = 0;}
-
-				else {
-
-						umbDISTANCIA = umbDISTANCIA - 0.1;}
-
-			}
-
-			sprintf(grado, "%4d", angLIDAR);
-
-			sprintf(cm,"%5.1f", umbDISTANCIA);
-
-			sprintf(porcentaje, "%3d", brilloDISP);
-
-			GUI_Text(zone_1.x + zone_1.size_x/2 - (strlen(grado)/2)*8, zone_1.y + zone_1.size_y/2 - 8,
-
-							(uint8_t*) grado, White, Black);	
-
-			GUI_Text(zone_2.x + zone_2.size_x/2 - (strlen(cm)/2)*8, zone_2.y + zone_2.size_y/2 - 8,
-
-							(uint8_t*) cm, White, Black);	
-
-			GUI_Text(zone_3.x + zone_3.size_x/2 - (strlen(porcentaje)/2)*8, zone_3.y + zone_3.size_y/2 - 8,
-
-							(uint8_t*) porcentaje, White, Black);
-
-			break;
-
-		case LiDAR: 	/* Visualización de LiDAR*/
-
-			if (zoneNewPressed(&zone_10)){
-
-				pintar_LCD(menu); // Cambio de pantalla
-
-				break;						// Salir del case
-
-			}
-
-			pintar_LCD(LiDAR); 	// Limpia pantalla y dibuja cuadro de MENU
-
-			analizar_LiDAR(1);	// Recorre scan_lidar_360, detecta objeto mas cercano y pinta puntos en el LCD
-
-			if(deteccion)
-
-			{
-
-				set_indicador_360(angulo_deteccion);			// Apuntar al objeto
-
-				sprintf(texto, "Objeto: %3d grados %4d mm", angulo_deteccion, distancia_minima);
-
-				GUI_Text(0, 300, (uint8_t *)texto, Red, Black);
-
-			}
-
-			else
-
-			{
-
-				set_indicador_360(0);											// En reposo
-
-				GUI_Text(0, 300, (uint8_t *)"Sin deteccion.           ", White, Black);
-
-			}
-
-			break;
-
-		case indicador: /* Elección de modo de indicador */
-
-			if (zoneNewPressed(&zone_10)) pintar_LCD(menu); // Cambio de pantalla
-
-			if (zoneNewPressed(&zone_1)){
-
-				modo_indicador = 0;		// Modo indicador por potenciometro
-
-				GUI_Text(0, 300, (uint8_t *)"                          ", White, Black);
-
-			}
-
-			if (zoneNewPressed(&zone_2))	modo_indicador = 1; 	// Modo indicador detección LiDAR
- 
-			if (!modo_indicador)		// Modo indicador por potenciometro
-
-			{
-
-				if (nueva_muestra)
-
+				if (zoneNewPressed(&zone_3)){
+						brilloDISP = 20;
+						brillo_auto = !brillo_auto;}
+				if (!brillo_auto)
 				{
-
-					nueva_muestra = 0;			// Borrar flag de muestra
-
-					V_pot = (uint32_t)(canal_0 * 3300/4095);			// Conversion del valor digital leido a mV
-
-					grados_pot =	(uint32_t)((V_pot * 360)/3300);	// Conversion de mV a grados
-
-					set_indicador_360(grados_pot);
-
+					if (zonePressed(&zone_8)){
+						(brilloDISP < 100) ? brilloDISP = brilloDISP + 1 : brilloDISP;
+					}
+					if (zonePressed(&zone_9)){
+						if(brilloDISP == 20) { 						// Brillo incial 20% para observar mejor el cambio del brillo
+								brilloDISP = 20;} 
+						else { 
+								brilloDISP = brilloDISP - 1;}
+					}
+				}
+				if (zoneNewPressed(&zone_4)){
+						(angLIDAR == 360) ? angLIDAR = 360 : angLIDAR ++; 
+				}
+				if (zoneNewPressed(&zone_5)){
+						(angLIDAR == 0) ? angLIDAR = 0 : angLIDAR --; 
+				}
+				if (zoneNewPressed(&zone_6)){
+						umbDISTANCIA = umbDISTANCIA + 0.1;
+				}
+				if (zoneNewPressed(&zone_7)){
+					if (umbDISTANCIA <= 0.1) {
+							umbDISTANCIA = 0;}
+					else {
+							umbDISTANCIA = umbDISTANCIA - 0.1;}
 				}
 
-			}
-
-			else 					// Modo indicador detección LiDAR
-
-			{
-
-				analizar_LiDAR(0);	// Deteccion de objetos sin pintar LiDAR en LCD
-
+		
+				sprintf(grado, "%4d", angLIDAR);
+				sprintf(cm,"%5.1f", umbDISTANCIA);
+				sprintf(porcentaje, "%3d", brilloDISP);
+				
+				GUI_Text(zone_1.x + zone_1.size_x/2 - (strlen(grado)/2)*8, zone_1.y + zone_1.size_y/2 - 8,
+								(uint8_t*) grado, White, Black);	
+				GUI_Text(zone_2.x + zone_2.size_x/2 - (strlen(cm)/2)*8, zone_2.y + zone_2.size_y/2 - 8,
+								(uint8_t*) cm, White, Black);	
+				GUI_Text(zone_3.x + zone_3.size_x/2 - (strlen(porcentaje)/2)*8, zone_3.y + zone_3.size_y/2 - 8,
+								(uint8_t*) porcentaje, White, Black);
+				break;
+			
+			case LiDAR: 	/* Visualización de LiDAR*/
+				if (zoneNewPressed(&zone_10)){
+					pintar_LCD(menu); // Cambio de pantalla
+					break;						// Salir del case
+				}
+				pintar_LCD(LiDAR); 	// Limpia pantalla y dibuja cuadro de MENU
+				analizar_LiDAR(1);	// Recorre scan_lidar_360, detecta objeto mas cercano y pinta puntos en el LCD
 				if(deteccion)
-
 				{
-
 					set_indicador_360(angulo_deteccion);			// Apuntar al objeto
-
 					sprintf(texto, "Objeto: %3d grados %4d mm", angulo_deteccion, distancia_minima);
-
 					GUI_Text(0, 300, (uint8_t *)texto, Red, Black);
-
 				}
-
 				else
-
 				{
-
 					set_indicador_360(0);											// En reposo
-
-					GUI_Text(0, 300, (uint8_t *)"Sin deteccion.            ", White, Black);
-
+					GUI_Text(0, 300, (uint8_t *)"Sin deteccion.           ", White, Black);
 				}
+				break;
+				
+			case indicador: /* Elección de modo de indicador */
+				if (zoneNewPressed(&zone_10)) pintar_LCD(menu); // Cambio de pantalla
+				if (zoneNewPressed(&zone_1)){
+					modo_indicador = 0;		// Modo indicador por potenciometro
+					GUI_Text(0, 300, (uint8_t *)"                          ", White, Black);  // Limpiar texto de indicador LiDAR
+				}
+				if (zoneNewPressed(&zone_2))	modo_indicador = 1; 	// Modo indicador detección LiDAR
 
+				if (!modo_indicador)		// Modo indicador por potenciometro
+				{
+					if (nueva_muestra)
+					{
+						nueva_muestra = 0;			// Borrar flag de muestra
+						
+						V_pot = (uint32_t)(canal_0 * 3300/4095);			// Conversion del valor digital leido a mV
+						grados_pot =	(uint32_t)((V_pot * 360)/3300);	// Conversion de mV a grados
+						set_indicador_360(grados_pot);
+					}
+				}
+				else 					// Modo indicador detección LiDAR
+				{
+					analizar_LiDAR(0);	// Deteccion de objetos sin pintar LiDAR en LCD
+					if(deteccion)
+					{
+						set_indicador_360(angulo_deteccion);			// Apuntar al objeto
+						sprintf(texto, "Objeto: %3d grados %4d mm", angulo_deteccion, distancia_minima);
+						GUI_Text(0, 300, (uint8_t *)texto, Red, Black);
+					}
+					else
+					{
+						set_indicador_360(0);											// En reposo
+						GUI_Text(0, 300, (uint8_t *)"Sin deteccion.            ", White, Black);
+					}
+					}
+				break;
+			
+			case sensor:	/* Temperatura y humedad */
+				if (zoneNewPressed(&zone_10)){
+					pintar_LCD(menu);	// Cambio de pantalla
+					break;						// Salir del case
+				}
+				sprintf(texto, "%5.1f", t);			// Temperatura (ºC)
+				GUI_Text(zone_1.x + zone_1.size_x/2 - (strlen(texto)/2)*8, zone_1.y + zone_1.size_y/2 - 8,
+								(uint8_t*) texto, White, Black);
+				sprintf(texto, "%5.1f", rh);		// Humedad (%RH)
+				GUI_Text(zone_2.x + zone_2.size_x/2 - (strlen(texto)/2)*8, zone_2.y + zone_2.size_y/2 - 8,
+								(uint8_t*) texto, White, Black);
+				if(!crc_ok)
+					GUI_Text(0, 300, (uint8_t *)"Error de CRC        ", Red, Black);
+				else
+					GUI_Text(0, 300, (uint8_t *)"                    ", White, Black);
+				break;
+			
+			default:
+				break;
 			}
-
-			break;
-
-		default:
-
-			break;
-
-	}
-
+	
 }
 
 //================================================= FIN AÑADIDO (P8) ============================================================================
