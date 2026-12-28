@@ -9,8 +9,8 @@
 
 void I2Cdelay(void)//retardo minimo de 4.7 us
 {
- unsigned char i;    
- for(i=0;i<100;i++); //Modificar límite para garantizar los tiempos (Bus standar -->F_max=100kHz)
+ unsigned int i;    
+ for(i=0;i<470;i++); //Modificar límite para garantizar los tiempos (Bus standar -->F_max=100kHz)
 }
 
 //Genera un pulso de reloj (1 ciclo)
@@ -71,9 +71,10 @@ unsigned char I2CGetByte(unsigned char ACK)
 {
 // ACK = 0, para cualquier byte que no sea el ultimo.
 // ACK = 1 (NACK), despues de leer el ultimo byte
- unsigned char i, byte;
+ unsigned char i, byte = 0;
  //CONFIGURAR PIN SDA COMO ENTRADA;	//configura pin SDA como entrada
  LPC_GPIO0->FIODIR&=~(1<<SDA);
+ I2Cdelay();
  for(i=0;i<8;i++){					//lee un bit comenzando por el MSB
 		
 		 LPC_GPIO0->FIOSET=(1<<SCL);//mientras SCL=1
